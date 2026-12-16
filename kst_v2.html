@@ -1,0 +1,506 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Air Writing Motion Tracker v2</title>
+<style>
+  :root{--primary:#2f5aff;--hover:#1e3fd1;--accent:#00c2a8;--bg:#f4f6fb;--text:#1c2436;--muted:#6b7280}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 "Segoe UI",system-ui,sans-serif}
+  header{background:#fff;padding:16px 24px;box-shadow:0 2px 12px rgba(24,35,74,.08)}
+  header h1{margin:0;font-size:21px;font-weight:600}
+  header small{color:var(--muted)}
+  .wrap{max-width:1150px;margin:22px auto;padding:0 16px}
+  .grid{display:grid;grid-template-columns:2fr 1fr;gap:18px}
+  @media(max-width:800px){.grid{grid-template-columns:1fr}}
+  .card{background:#fff;border-radius:14px;padding:20px;box-shadow:0 4px 18px rgba(30,41,82,.08);margin-bottom:18px}
+  .card h3{margin:0 0 8px;font-size:16px;font-weight:600}
+  .stage{position:relative;width:100%;background:#111827;border-radius:12px;overflow:hidden;aspect-ratio:4/3}
+  canvas{width:100%;height:100%;display:block;cursor:default}
+  canvas.pick{cursor:crosshair}
+  /* video must stay rendered (not display:none) so frames keep decoding */
+  video{position:absolute;left:0;top:0;width:2px;height:2px;opacity:0;pointer-events:none}
+  .overlay-msg{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:#cbd5e1;text-align:center;padding:20px;pointer-events:none}
+  button{border:0;background:var(--primary);color:#fff;border-radius:8px;padding:10px 14px;cursor:pointer;margin:4px 4px 4px 0;font:inherit;font-weight:500}
+  button:hover:not(:disabled){background:var(--hover)}
+  button.secondary{background:#e9eeff;color:var(--hover)}
+  button:disabled{opacity:.5;cursor:not-allowed}
+  label{display:block;margin:12px 0 4px;font-weight:500}
+  select,input[type=range]{width:100%}
+  select{padding:8px;border-radius:8px;border:1px solid #d6dbe8;font:inherit}
+  #status{margin:12px 0 4px;padding:10px 12px;border-radius:8px;background:#eef2ff;color:#1e3fd1}
+  #status.err{background:#fdecec;color:#b42318}
+  #status.ok{background:#e7fbf6;color:#087968}
+  #result{font-size:30px;font-weight:700;min-height:44px;overflow-wrap:anywhere}
+  small,.muted{color:var(--muted)}
+  .swatch{display:inline-block;width:18px;height:18px;border-radius:4px;border:1px solid #cbd5e1;vertical-align:middle;margin-left:6px;background:#fff}
+  #diag{white-space:pre-wrap;font:13px/1.6 Consolas,monospace;background:#f8fafc;border-radius:8px;padding:12px;margin:8px 0 0}
+  .hidden{display:none}
+</style>
+</head>
+<body>
+<header>
+  <h1>✍️ Air Writing Motion Tracker <small>v2</small></h1>
+  <small>Camera-based fingertip tracing with experimental character recognition</small>
+</header>
+
+<main class="wrap">
+  <div class="grid">
+    <section class="card">
+      <div class="stage">
+        <video id="video" autoplay muted playsinline></video>
+        <canvas id="canvas" width="640" height="480"></canvas>
+        <div id="placeholder" class="overlay-msg">Camera is off.<br>Press “Start camera” to begin.</div>
+      </div>
+      <div id="status" role="status" aria-live="polite">Ready. Press “Start camera”.</div>
+      <button id="btnStart" type="button">Start camera</button>
+      <button id="btnStop" type="button" class="secondary" disabled>Stop camera</button>
+      <button id="btnWrite" type="button" disabled>Start writing</button>
+      <button id="btnClear" type="button" class="secondary">Clear</button>
+    </section>
+
+    <aside class="card">
+      <h3>Tracking</h3>
+      <label for="mode">Tracking mode</label>
+      <select id="mode">
+        <option value="hand">Hand tracking (AI, needs internet once)</option>
+        <option value="color">Color marker (works offline)</option>
+      </select>
+
+      <div id="colorBox" class="hidden">
+        <p class="muted" style="margin:10px 0 4px">Hold a brightly colored object (pen cap, sticker, colored fingertip cap). Then <b>select it on the video</b> to lock its color.</p>
+        <button id="btnPick" type="button" class="secondary" disabled>Pick marker color</button>
+        <span class="swatch" id="swatch"></span>
+        <label for="tol">Color tolerance</label>
+        <input id="tol" type="range" min="15" max="120" value="60">
+      </div>
+
+      <label for="cam">Camera</label>
+      <select id="cam"><option value="">Default camera</option></select>
+
+      <label for="smooth">Motion smoothing</label>
+      <input id="smooth" type="range" min="0" max="90" value="50">
+
+      <h3 style="margin-top:18px">Recognized character</h3>
+      <div id="result" aria-live="polite">—</div>
+      <small id="note">Experimental: matches a simple set of capital letters and digits.</small>
+      <p>
+        <button id="btnRecog" type="button" class="secondary">Recognize</button>
+        <button id="btnPng" type="button" class="secondary">Save PNG</button>
+      </p>
+    </aside>
+  </div>
+
+  <section class="card">
+    <h3>Troubleshooting</h3>
+    <button id="btnDiag" type="button" class="secondary">Run diagnostics</button>
+    <div id="diag" class="hidden"></div>
+    <p class="muted" style="margin-bottom:0">Camera processing happens in your browser; no video is uploaded. Hand tracking downloads the MediaPipe library from a CDN the first time. If your network blocks it, the tool switches to Color marker mode automatically.</p>
+  </section>
+</main>
+
+<script>
+(function () {
+  'use strict';
+
+  var $ = function (id) { return document.getElementById(id); };
+  var video = $('video'), canvas = $('canvas');
+  var ctx = canvas.getContext('2d');
+  var small = document.createElement('canvas');
+  small.width = 160; small.height = 120;
+  var sctx = small.getContext('2d', { willReadFrequently: true });
+
+  var S = {
+    stream: null, running: false, writing: false, points: [], tip: null,
+    hands: null, handsState: 'idle', handBusy: false, raf: 0,
+    color: null, picking: false, startToken: 0
+  };
+
+  var MP_BASES = [
+    'https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1646424915/',
+    'https://unpkg.com/@mediapipe/hands@0.4.1646424915/'
+  ];
+  var mpBase = null;
+
+  /* ---------- helpers ---------- */
+  function setStatus(msg, kind) {
+    var el = $('status');
+    el.textContent = msg;
+    el.className = kind || '';
+  }
+
+  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+
+  function withTimeout(p, ms, label) {
+    return Promise.race([p, new Promise(function (_, rej) {
+      setTimeout(function () { rej(new Error(label + ' timed out')); }, ms);
+    })]);
+  }
+
+  function friendlyError(e) {
+    var n = e && e.name;
+    if (n === 'NotAllowedError' || n === 'SecurityError' || n === 'PermissionDeniedError')
+      return 'Camera permission was blocked. Select the camera/lock icon in the address bar, set Camera to Allow, then reload this page and try again. (Also check Windows Settings > Privacy > Camera.)';
+    if (n === 'NotFoundError' || n === 'DevicesNotFoundError')
+      return 'No camera was found. Connect a camera and try again.';
+    if (n === 'NotReadableError' || n === 'TrackStartError')
+      return 'The camera is being used by another app (Teams, Zoom, another tab). Close it and try again.';
+    if (n === 'OverconstrainedError')
+      return 'The selected camera does not support the requested settings. Choose "Default camera" and try again.';
+    return 'Could not start the camera: ' + ((e && e.message) || e);
+  }
+
+  /* ---------- camera ---------- */
+  async function getStream() {
+    var devId = $('cam').value;
+    var attempts = [];
+    var v1 = { width: { ideal: 1280 }, height: { ideal: 720 } };
+    if (devId) v1.deviceId = { exact: devId }; else v1.facingMode = 'user';
+    attempts.push({ video: v1, audio: false });
+    attempts.push({ video: devId ? { deviceId: { exact: devId } } : true, audio: false });
+    var lastErr;
+    for (var i = 0; i < attempts.length; i++) {
+      try { return await navigator.mediaDevices.getUserMedia(attempts[i]); }
+      catch (e) {
+        lastErr = e;
+        if (e.name === 'NotAllowedError' || e.name === 'NotReadableError' || e.name === 'NotFoundError') break;
+      }
+    }
+    throw lastErr;
+  }
+
+  async function listCameras() {
+    try {
+      var devs = await navigator.mediaDevices.enumerateDevices();
+      var cams = devs.filter(function (d) { return d.kind === 'videoinput'; });
+      var sel = $('cam'), cur = sel.value;
+      sel.innerHTML = '<option value="">Default camera</option>';
+      cams.forEach(function (d, i) {
+        var o = document.createElement('option');
+        o.value = d.deviceId;
+        o.textContent = d.label || ('Camera ' + (i + 1));
+        sel.appendChild(o);
+      });
+      sel.value = cur;
+    } catch (e) { /* non-fatal */ }
+  }
+
+  async function startCamera() {
+    if (S.running) return;
+    var token = ++S.startToken;
+    $('btnStart').disabled = true;
+    setStatus('Requesting camera access… please select Allow if your browser asks.');
+    try {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        throw new Error('This page cannot access the camera. Open it in Chrome or Edge, from a local file, localhost, or an https:// address.');
+      }
+      var stream = await getStream();
+      if (token !== S.startToken) { stream.getTracks().forEach(function (t) { t.stop(); }); return; }
+      S.stream = stream;
+      video.srcObject = stream;
+      try { await video.play(); } catch (e) { /* autoplay attr covers it */ }
+
+      var t0 = Date.now();
+      while ((!video.videoWidth || video.readyState < 2) && Date.now() - t0 < 8000) await sleep(80);
+      if (!video.videoWidth) throw new Error('The camera opened but is not sending video frames.');
+
+      var vw = video.videoWidth, vh = video.videoHeight, sc = Math.min(1, 960 / vw);
+      canvas.width = Math.round(vw * sc); canvas.height = Math.round(vh * sc);
+      document.querySelector('.stage').style.aspectRatio = vw + ' / ' + vh;
+
+      S.running = true;
+      S.points = []; S.tip = null;
+      $('placeholder').classList.add('hidden');
+      $('btnStop').disabled = false;
+      $('btnWrite').disabled = false;
+      $('btnPick').disabled = false;
+      setStatus('Camera is on.', 'ok');
+      listCameras();
+      loop();
+      initTracking();
+    } catch (e) {
+      setStatus(friendlyError(e), 'err');
+      stopCamera(true);
+    } finally {
+      $('btnStart').disabled = S.running;
+    }
+  }
+
+  function stopCamera(silent) {
+    S.startToken++;
+    S.running = false; S.writing = false; S.picking = false;
+    cancelAnimationFrame(S.raf);
+    if (S.stream) S.stream.getTracks().forEach(function (t) { t.stop(); });
+    S.stream = null;
+    video.srcObject = null;
+    S.tip = null;
+    $('btnStart').disabled = false;
+    $('btnStop').disabled = true;
+    $('btnWrite').disabled = true; $('btnWrite').textContent = 'Start writing';
+    $('btnPick').disabled = true;
+    canvas.classList.remove('pick');
+    $('placeholder').classList.remove('hidden');
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    if (!silent) setStatus('Camera stopped.');
+  }
+
+  /* ---------- tracking: MediaPipe ---------- */
+  function loadScript(src) {
+    return new Promise(function (res, rej) {
+      var s = document.createElement('script');
+      s.src = src; s.crossOrigin = 'anonymous';
+      s.onload = res;
+      s.onerror = function () { rej(new Error('blocked: ' + src)); };
+      document.head.appendChild(s);
+    });
+  }
+
+  async function ensureHands() {
+    if (S.handsState === 'ready') return true;
+    if (S.handsState === 'loading') return false;
+    S.handsState = 'loading';
+    try {
+      if (typeof window.Hands === 'undefined') {
+        var ok = false;
+        for (var i = 0; i < MP_BASES.length && !ok; i++) {
+          try { await withTimeout(loadScript(MP_BASES[i] + 'hands.js'), 12000, 'Loading hand model'); mpBase = MP_BASES[i]; ok = true; }
+          catch (e) { /* try next */ }
+        }
+        if (!ok) throw new Error('MediaPipe could not be downloaded (network or firewall may be blocking the CDN).');
+      }
+      if (!mpBase) mpBase = MP_BASES[0];
+      var h = new window.Hands({ locateFile: function (f) { return mpBase + f; } });
+      h.setOptions({ maxNumHands: 1, modelComplexity: 1, minDetectionConfidence: 0.5, minTrackingConfidence: 0.5 });
+      h.onResults(onHandResults);
+      await withTimeout(h.initialize(), 40000, 'Hand model initialization');
+      S.hands = h; S.handsState = 'ready';
+      return true;
+    } catch (e) {
+      S.handsState = 'failed';
+      S.handsError = e.message;
+      return false;
+    }
+  }
+
+  async function initTracking() {
+    if ($('mode').value === 'color') { showMode(); return; }
+    setStatus('Camera is on. Loading hand tracking model…');
+    var ok = await ensureHands();
+    if (!S.running) return;
+    if (ok) {
+      setStatus('Hand tracking ready. Show your hand, then press “Start writing”.', 'ok');
+    } else {
+      $('mode').value = 'color'; showMode();
+      setStatus('Camera works, but hand tracking could not load (' + S.handsError + ') Switched to Color marker mode: press “Pick marker color” and select your marker on the video.', 'err');
+    }
+  }
+
+  function onHandResults(r) {
+    if ($('mode').value !== 'hand') return;
+    var lm = r.multiHandLandmarks && r.multiHandLandmarks[0];
+    if (!lm) { S.tip = null; return; }
+    pushTip((1 - lm[8].x) * canvas.width, lm[8].y * canvas.height);
+  }
+
+  async function sendHand() {
+    if (S.handsState !== 'ready' || S.handBusy) return;
+    S.handBusy = true;
+    try { await S.hands.send({ image: video }); } catch (e) { /* ignore single-frame errors */ }
+    S.handBusy = false;
+  }
+
+  /* ---------- tracking: color marker ---------- */
+  function sampleSmall() {
+    sctx.drawImage(video, 0, 0, small.width, small.height);
+    return sctx.getImageData(0, 0, small.width, small.height);
+  }
+
+  function trackColor() {
+    if (!S.color) return;
+    var img = sampleSmall(), d = img.data, tol = +$('tol').value, tol2 = tol * tol;
+    var sx = 0, sy = 0, n = 0, c = S.color;
+    for (var y = 0; y < small.height; y++) {
+      for (var x = 0; x < small.width; x++) {
+        var i = (y * small.width + x) * 4;
+        var dr = d[i] - c[0], dg = d[i + 1] - c[1], db = d[i + 2] - c[2];
+        if (dr * dr + dg * dg + db * db < tol2) { sx += x; sy += y; n++; }
+      }
+    }
+    if (n < 6) { S.tip = null; return; }
+    var cx = sx / n / small.width, cy = sy / n / small.height;
+    pushTip((1 - cx) * canvas.width, cy * canvas.height);
+  }
+
+  function pickColorAt(clientX, clientY) {
+    var rect = canvas.getBoundingClientRect();
+    var fx = (clientX - rect.left) / rect.width, fy = (clientY - rect.top) / rect.height;
+    var img = sampleSmall();
+    var px = Math.round((1 - fx) * small.width), py = Math.round(fy * small.height);
+    var r = 0, g = 0, b = 0, n = 0;
+    for (var dy = -2; dy <= 2; dy++) for (var dx = -2; dx <= 2; dx++) {
+      var x = px + dx, y = py + dy;
+      if (x < 0 || y < 0 || x >= small.width || y >= small.height) continue;
+      var i = (y * small.width + x) * 4;
+      r += img.data[i]; g += img.data[i + 1]; b += img.data[i + 2]; n++;
+    }
+    if (!n) return;
+    S.color = [r / n, g / n, b / n];
+    $('swatch').style.background = 'rgb(' + Math.round(S.color[0]) + ',' + Math.round(S.color[1]) + ',' + Math.round(S.color[2]) + ')';
+    S.picking = false; canvas.classList.remove('pick');
+    setStatus('Marker color locked. Press “Start writing” and move the marker.', 'ok');
+  }
+
+  /* ---------- shared drawing/recording ---------- */
+  function pushTip(x, y) {
+    var a = 1 - (+$('smooth').value) / 100;
+    if (S.tip) { x = S.tip.x + (x - S.tip.x) * a; y = S.tip.y + (y - S.tip.y) * a; }
+    S.tip = { x: x, y: y };
+    if (S.writing && S.points.length < 6000) S.points.push({ x: x, y: y });
+  }
+
+  function render() {
+    var W = canvas.width, H = canvas.height;
+    ctx.fillStyle = '#111827'; ctx.fillRect(0, 0, W, H);
+    if (video.readyState >= 2) {
+      ctx.save(); ctx.translate(W, 0); ctx.scale(-1, 1); ctx.drawImage(video, 0, 0, W, H); ctx.restore();
+    }
+    if (S.points.length > 1) {
+      ctx.strokeStyle = '#00e5b9'; ctx.lineWidth = Math.max(4, W / 120);
+      ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+      ctx.beginPath();
+      S.points.forEach(function (p, i) { if (i) ctx.lineTo(p.x, p.y); else ctx.moveTo(p.x, p.y); });
+      ctx.stroke();
+    }
+    if (S.tip) {
+      ctx.beginPath(); ctx.fillStyle = S.writing ? '#ffda63' : '#ffffff';
+      ctx.arc(S.tip.x, S.tip.y, Math.max(8, W / 70), 0, Math.PI * 2); ctx.fill();
+    }
+  }
+
+  function loop() {
+    if (!S.running) return;
+    if (video.readyState >= 2) {
+      var mode = $('mode').value;
+      if (mode === 'hand') {
+        if (S.handsState === 'idle') ensureHands();
+        sendHand();
+      } else trackColor();
+    }
+    render();
+    S.raf = requestAnimationFrame(loop);
+  }
+
+  /* ---------- recognition (simple template matcher) ---------- */
+  function normalize(pts) {
+    if (!pts || pts.length < 2) return null;
+    var xs = pts.map(function (p) { return p.x; }), ys = pts.map(function (p) { return p.y; });
+    var minx = Math.min.apply(null, xs), maxx = Math.max.apply(null, xs);
+    var miny = Math.min.apply(null, ys), maxy = Math.max.apply(null, ys);
+    var span = Math.max(maxx - minx, maxy - miny, 1);
+    return pts.map(function (p) { return { x: (p.x - minx) / span, y: (p.y - miny) / span }; });
+  }
+  function resample(pts, n) {
+    n = n || 64;
+    if (!pts) return null;
+    var d = [0], i;
+    for (i = 1; i < pts.length; i++) d.push(d[i - 1] + Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y));
+    var total = d[d.length - 1];
+    if (total < 0.05) return null;
+    var out = [], j = 1;
+    for (var k = 0; k < n; k++) {
+      var t = total * k / (n - 1);
+      while (j < d.length - 1 && d[j] < t) j++;
+      var a = pts[j - 1], b = pts[j], q = (t - d[j - 1]) / ((d[j] - d[j - 1]) || 1);
+      out.push({ x: a.x + (b.x - a.x) * q, y: a.y + (b.y - a.y) * q });
+    }
+    return out;
+  }
+  var SHAPES = {
+    I: [[.5,0],[.5,1]], L: [[0,0],[0,1],[1,1]], V: [[0,0],[.5,1],[1,0]],
+    U: [[0,0],[0,.8],[.2,1],[.8,1],[1,.8],[1,0]], Z: [[0,0],[1,0],[0,1],[1,1]],
+    N: [[0,1],[0,0],[1,1],[1,0]], M: [[0,1],[0,0],[.5,.55],[1,0],[1,1]],
+    W: [[0,0],[.25,1],[.5,.4],[.75,1],[1,0]],
+    C: [[1,.05],[.3,0],[0,.25],[0,.75],[.3,1],[1,.95]],
+    O: [[.5,0],[.1,.1],[0,.5],[.1,.9],[.5,1],[.9,.9],[1,.5],[.9,.1],[.5,0]],
+    S: [[1,0],[.2,0],[0,.25],[.5,.5],[1,.75],[.8,1],[0,1]],
+    J: [[1,0],[1,.8],[.7,1],[.2,1],[0,.7]],
+    '7': [[0,0],[1,0],[.3,1]], '2': [[0,.2],[.2,0],[.8,0],[1,.3],[0,1],[1,1]],
+    '3': [[0,0],[1,0],[.5,.5],[1,.5],[1,1],[0,1]]
+  };
+  var TEMPLATES;
+  function addDense(arr) {
+    return normalize(arr.map(function (p) { return { x: p[0], y: p[1] }; }));
+  }
+  TEMPLATES = Object.keys(SHAPES).map(function (k) { return [k, resample(addDense(SHAPES[k]))]; });
+
+  function recognize() {
+    var p = S.points.length >= 8 ? resample(normalize(S.points)) : null;
+    if (!p) { $('result').textContent = 'Not enough movement'; return; }
+    var ranked = TEMPLATES.map(function (t) {
+      var s = 0; for (var i = 0; i < p.length; i++) s += Math.hypot(p[i].x - t[1][i].x, p[i].y - t[1][i].y);
+      return { key: t[0], score: s / p.length };
+    }).sort(function (a, b) { return a.score - b.score; });
+    $('result').textContent = ranked[0].score > 0.36 ? 'Uncertain' : ranked[0].key + ' (possible)';
+    $('note').textContent = 'Closest matches: ' + ranked.slice(0, 3).map(function (r) { return r.key; }).join(', ') + '. This is a simple shape matcher, not trained handwriting AI.';
+  }
+
+  /* ---------- diagnostics ---------- */
+  async function diagnostics() {
+    var lines = [];
+    lines.push('Page address type : ' + location.protocol);
+    lines.push('Secure context    : ' + window.isSecureContext);
+    lines.push('Camera API        : ' + !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia));
+    try {
+      if (navigator.permissions && navigator.permissions.query) {
+        var p = await navigator.permissions.query({ name: 'camera' });
+        lines.push('Camera permission : ' + p.state);
+      }
+    } catch (e) { lines.push('Camera permission : (browser does not report)'); }
+    try {
+      var devs = await navigator.mediaDevices.enumerateDevices();
+      lines.push('Cameras detected  : ' + devs.filter(function (d) { return d.kind === 'videoinput'; }).length);
+    } catch (e) { lines.push('Cameras detected  : unknown'); }
+    lines.push('Hand model state  : ' + S.handsState + (S.handsError ? ' (' + S.handsError + ')' : ''));
+    lines.push('Camera running    : ' + S.running);
+    var box = $('diag'); box.textContent = lines.join('\n'); box.classList.remove('hidden');
+  }
+
+  /* ---------- events ---------- */
+  $('btnStart').addEventListener('click', startCamera);
+  $('btnStop').addEventListener('click', function () { stopCamera(false); });
+  $('btnWrite').addEventListener('click', function () {
+    S.writing = !S.writing;
+    $('btnWrite').textContent = S.writing ? 'Stop writing' : 'Start writing';
+    if (S.writing) { setStatus('Recording movement…'); }
+    else { setStatus('Stroke captured.', 'ok'); recognize(); }
+  });
+  $('btnClear').addEventListener('click', function () { S.points = []; $('result').textContent = '—'; });
+  $('btnRecog').addEventListener('click', recognize);
+  $('btnPng').addEventListener('click', function () {
+    var a = document.createElement('a'); a.href = canvas.toDataURL('image/png'); a.download = 'air-writing.png'; a.click();
+  });
+  $('btnDiag').addEventListener('click', diagnostics);
+  $('btnPick').addEventListener('click', function () {
+    S.picking = true; canvas.classList.add('pick');
+    setStatus('Select your colored marker on the video.');
+  });
+  canvas.addEventListener('click', function (e) { if (S.picking && S.running) pickColorAt(e.clientX, e.clientY); });
+
+  function showMode() { $('colorBox').classList.toggle('hidden', $('mode').value !== 'color'); }
+  $('mode').addEventListener('change', function () {
+    showMode(); S.tip = null;
+    if (S.running && $('mode').value === 'hand') initTracking();
+    if (S.running && $('mode').value === 'color') setStatus('Color marker mode: press “Pick marker color”, then select your marker on the video.');
+  });
+  $('cam').addEventListener('change', function () { if (S.running) { stopCamera(true); startCamera(); } });
+  window.addEventListener('pagehide', function () { stopCamera(true); });
+
+  showMode();
+  if (!window.isSecureContext && location.protocol !== 'file:') {
+    setStatus('This page is not on a secure address, so browsers will block the camera. Open it as a local file, from localhost, or over https://', 'err');
+  }
+})();
+</script>
+</body>
+</html>
